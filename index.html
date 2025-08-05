@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AWS Solution Estimator</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <div class="aws-logo">
+                <svg width="50" height="30" viewBox="0 0 50 30" fill="none">
+                    <path d="M15.7 26.8c-5.9 0-10.7-1.4-14.4-4.2-.3-.2-.3-.6 0-.8.3-.2.8-.1 1.1.1 3.4 2.5 7.8 3.8 12.3 3.8 3 0 6.3-.6 9.3-1.8.5-.2 1.1.1 1.3.6.2.5-.1 1.1-.6 1.3-3.3 1.3-6.9 2-9 2z" fill="#FF9900"/>
+                    <path d="M46.1 24.3c-.4-.5-2.7-.2-3.7-.1-.3 0-.4-.2-.1-.4 1.8-1.3 4.8-1 5.1-.5.3.5-.1 3.8-2 5.4-.2.2-.4.1-.3-.1.4-1 1.4-3.2 1-3.3z" fill="#FF9900"/>
+                    <path d="M43.2 11.1V9.8c0-.2.1-.3.3-.3h5.4c.2 0 .3.1.3.3v1.1c0 .2-.1.4-.3.6l-2.8 4v.1h2.9c.2 0 .3.1.3.3v1.2c0 .2-.1.3-.3.3h-5.7c-.2 0-.3-.1-.3-.3v-1c0-.2.1-.4.3-.6l2.9-4.1v-.1h-2.7c-.2 0-.3-.1-.3-.3z" fill="#232F3E"/>
+                </svg>
+            </div>
+            <h1>AWS Solution Estimator</h1>
+            <p class="subtitle">Get cost estimates for your AWS solutions in plain English</p>
+        </header>
+
+        <main class="main-content">
+            <div class="chat-container">
+                <div class="chat-messages" id="chatMessages">
+                    <div class="message bot-message">
+                        <div class="message-content">
+                            <p>👋 Hi! I'm your AWS Solution Estimator. I help you understand the costs of AWS solutions based on your business needs.</p>
+                            <p>Tell me about what you're trying to build, and I'll ask a few simple questions to give you a realistic cost estimate.</p>
+                            <p><strong>Example:</strong> "I want to build an e-commerce website" or "I need a data analytics platform for my startup"</p>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="chat-input-container">
+                    <div class="input-group">
+                        <input type="text" id="userInput" placeholder="Describe your AWS solution needs..." maxlength="500">
+                        <button id="sendButton" class="send-button">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+                            </svg>
+                        </button>
+                    </div>
+                    <div class="input-help">
+                        <small>Press Enter to send • Powered by Amazon Bedrock</small>
+                    </div>
+                </div>
+            </div>
+
+            <div class="estimate-panel" id="estimatePanel" style="display: none;">
+                <h3>💰 Cost Estimate</h3>
+                <div class="estimate-content" id="estimateContent">
+                    <!-- Estimate details will be populated here -->
+                </div>
+                <div class="estimate-actions">
+                    <button class="secondary-button" id="newEstimateButton">New Estimate</button>
+                    <button class="primary-button" id="exportButton">Export Estimate</button>
+                </div>
+            </div>
+        </main>
+
+        <footer class="footer">
+            <p>This is a demo application. Estimates are for planning purposes only. Actual AWS costs may vary based on usage patterns, region, and specific configurations.</p>
+        </footer>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>

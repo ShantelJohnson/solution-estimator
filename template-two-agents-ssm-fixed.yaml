@@ -1,0 +1,1762 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS Solution Estimator - Two-Agent Architecture with SSM Parameter Store (No Circular Dependencies)'
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Name for the S3 bucket
+  BedrockModelId:
+    Type: String
+    Default: 'anthropic.claude-3-haiku-20240307-v1:0'
+    Description: Bedrock model ID for the agents
+    AllowedValues:
+      - 'anthropic.claude-3-haiku-20240307-v1:0'
+      - 'anthropic.claude-3-sonnet-20240229-v1:0'
+
+Resources:
+  # S3 Bucket for static website hosting (private)
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # S3 Bucket for Bedrock Agent artifacts
+  BedrockArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'bedrock-artifacts-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # CloudFront Origin Access Control
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    DependsOn: WebsiteBucket
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-OAC'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # CloudFront Distribution
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: 
+      - WebsiteBucket
+      - OriginAccessControl
+    Properties:
+      DistributionConfig:
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+        Enabled: true
+        DefaultRootObject: index.html
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          ForwardedValues:
+            QueryString: false
+            Cookies:
+              Forward: none
+          MinTTL: 0
+          DefaultTTL: 86400
+          MaxTTL: 31536000
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_100
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  # Enhanced Lambda Execution Role for pricing calculations
+  PricingLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ComprehensivePricingAPIAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - pricing:GetProducts
+                  - pricing:DescribeServices
+                  - pricing:GetAttributeValues
+                  - ce:GetCostAndUsage
+                  - ce:GetUsageReport
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/*'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/solution-estimator/${AWS::StackName}/*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub '${BedrockArtifactsBucket.Arn}'
+                  - !Sub '${BedrockArtifactsBucket.Arn}/processed-pricing/*'
+
+  # Lambda Execution Role for conversation orchestration
+  ConversationLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ConversationOrchestrationAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/*'
+              - Effect: Allow
+                Action:
+                  - bedrock-agent:InvokeAgent
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/solution-estimator/${AWS::StackName}/*'
+
+  # Bedrock Agent Service Role
+  BedrockAgentServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BedrockAgentPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/*'
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: 
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub '${BedrockArtifactsBucket.Arn}/*'
+
+  # ===== NEW PRICING INFRASTRUCTURE COMPONENTS =====
+  
+  # EventBridge rule to trigger weekly pricing downloads
+  WeeklyPricingDownloadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-weekly-pricing-download'
+      Description: 'Triggers weekly AWS pricing data download and processing'
+      ScheduleExpression: 'cron(0 2 ? * SUN *)'  # Every Sunday at 2 AM UTC
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt PricingDownloadFunction.Arn
+          Id: 'PricingDownloadTarget'
+
+  # Permission for EventBridge to invoke the pricing download Lambda
+  PricingDownloadLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PricingDownloadFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WeeklyPricingDownloadRule.Arn
+
+  # IAM role for the pricing download Lambda
+  PricingDownloadExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3PricingBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub '${BedrockArtifactsBucket.Arn}'
+                  - !Sub '${BedrockArtifactsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt PricingProcessingFunction.Arn
+
+  # IAM role for the pricing processing Lambda
+  PricingProcessingExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3PricingBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub '${BedrockArtifactsBucket.Arn}'
+                  - !Sub '${BedrockArtifactsBucket.Arn}/*'
+
+  # Lambda function for downloading raw pricing data
+  PricingDownloadFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-pricing-download'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt PricingDownloadExecutionRole.Arn
+      Timeout: 900  # 15 minutes
+      MemorySize: 1024
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import requests
+          from datetime import datetime
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          s3_client = boto3.client('s3')
+          lambda_client = boto3.client('lambda')
+
+          BUCKET_NAME = 'bedrock-artifacts-926942775727'
+          RAW_PREFIX = 'raw-pricing'
+
+          # Services to download pricing for
+          SERVICES_TO_DOWNLOAD = [
+              'AmazonEC2',
+              'AmazonRDS', 
+              'AmazonES',      # OpenSearch
+              'AmazonSageMaker',
+              'AWSLambda',
+              'AmazonDynamoDB',
+              'AmazonS3'
+          ]
+
+          def lambda_handler(event, context):
+              """Download raw AWS pricing data and trigger processing"""
+              
+              try:
+                  logger.info("Starting weekly pricing data download")
+                  
+                  # Get the pricing index
+                  index_url = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/index.json"
+                  logger.info(f"Fetching pricing index from: {index_url}")
+                  
+                  index_response = requests.get(index_url, timeout=30)
+                  index_response.raise_for_status()
+                  index_data = index_response.json()
+                  
+                  downloaded_services = []
+                  
+                  for service_code in SERVICES_TO_DOWNLOAD:
+                      try:
+                          logger.info(f"Processing {service_code}...")
+                          
+                          if service_code not in index_data.get('offers', {}):
+                              logger.warning(f"Service {service_code} not found in pricing index")
+                              continue
+                          
+                          # Get service pricing URL
+                          service_info = index_data['offers'][service_code]
+                          service_url = service_info.get('currentVersionUrl')
+                          
+                          if not service_url:
+                              logger.warning(f"No pricing URL found for {service_code}")
+                              continue
+                          
+                          full_url = f"https://pricing.us-east-1.amazonaws.com{service_url}"
+                          logger.info(f"Downloading {service_code} from: {full_url}")
+                          
+                          # Download service pricing data
+                          service_response = requests.get(full_url, timeout=300)  # 5 minute timeout
+                          service_response.raise_for_status()
+                          
+                          # Save raw data to S3
+                          s3_key = f"{RAW_PREFIX}/{service_code.lower()}-{datetime.now().strftime('%Y-%m-%d')}.json"
+                          
+                          s3_client.put_object(
+                              Bucket=BUCKET_NAME,
+                              Key=s3_key,
+                              Body=service_response.content,
+                              ContentType='application/json',
+                              Metadata={
+                                  'service': service_code,
+                                  'download_date': datetime.now().isoformat(),
+                                  'source_url': full_url
+                              }
+                          )
+                          
+                          downloaded_services.append({
+                              'service': service_code,
+                              's3_key': s3_key,
+                              'size_mb': round(len(service_response.content) / 1024 / 1024, 2)
+                          })
+                          
+                          logger.info(f"Successfully downloaded {service_code} ({downloaded_services[-1]['size_mb']} MB)")
+                          
+                      except Exception as e:
+                          logger.error(f"Error downloading {service_code}: {str(e)}")
+                          continue
+                  
+                  # Trigger processing Lambda
+                  if downloaded_services:
+                      logger.info("Triggering pricing processing function")
+                      
+                      processing_payload = {
+                          'downloaded_services': downloaded_services,
+                          'download_date': datetime.now().isoformat()
+                      }
+                      
+                      lambda_client.invoke(
+                          FunctionName=context.function_name.replace('-download', '-processing'),
+                          InvocationType='Event',  # Async invocation
+                          Payload=json.dumps(processing_payload)
+                      )
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': 'Pricing download completed successfully',
+                          'downloaded_services': len(downloaded_services),
+                          'services': [s['service'] for s in downloaded_services]
+                      })
+                  }
+                  
+              except Exception as e:
+                  logger.error(f"Error in pricing download: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({
+                          'error': str(e)
+                      })
+                  }
+
+  # Lambda function for processing raw pricing data
+  PricingProcessingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-pricing-processing'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt PricingProcessingExecutionRole.Arn
+      Timeout: 900  # 15 minutes
+      MemorySize: 2048  # More memory for processing large files
+      Code:
+        ZipFile: |
+          # Processing Lambda code will be added in next step
+          import json
+          def lambda_handler(event, context):
+              return {'statusCode': 200, 'body': 'Processing function placeholder'}
+
+  # ===== END NEW PRICING INFRASTRUCTURE =====
+
+  # Lambda function for pricing calculations (Agent 2)
+  PricingCalculatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-pricing-calculator'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt PricingLambdaExecutionRole.Arn
+      Timeout: 90
+      MemorySize: 1024
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import boto3
+          from botocore.exceptions import ClientError
+          from datetime import datetime
+          import re
+          import os
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          # Initialize AWS clients
+          pricing_client = boto3.client('pricing', region_name='us-east-1')
+          bedrock_client = boto3.client('bedrock-runtime', region_name='us-east-1')
+          ssm_client = boto3.client('ssm')
+          
+          def lambda_handler(event, context):
+              """
+              Pricing Specialist Lambda - Only handles specific solution requests
+              """
+              try:
+                  # Handle Bedrock Agent format
+                  if 'inputText' in event:
+                      user_request = event.get('inputText', '')
+                      session_attributes = event.get('sessionAttributes', {})
+                      
+                      logger.info(f"Pricing Agent request: {user_request}")
+                      
+                      # Use Bedrock to analyze requirements and map to AWS services
+                      service_analysis = analyze_requirements_with_bedrock(user_request)
+                      
+                      # Get real pricing for the identified services
+                      pricing_data = get_pricing_for_services(service_analysis)
+                      
+                      # Format response for Bedrock Agent
+                      response = {
+                          'messageVersion': '1.0',
+                          'response': {
+                              'actionGroup': 'pricing_calculator',
+                              'function': 'calculate_solution_pricing',
+                              'functionResponse': {
+                                  'responseBody': {
+                                      'TEXT': {
+                                          'body': json.dumps(pricing_data)
+                                      }
+                                  }
+                              }
+                          },
+                          'sessionAttributes': session_attributes
+                      }
+                      return response
+                      
+                  else:
+                      # Direct API Gateway invocation (backward compatibility)
+                      body = json.loads(event.get('body', '{}'))
+                      user_request = body.get('message', '')
+                      
+                      service_analysis = analyze_requirements_with_bedrock(user_request)
+                      pricing_data = get_pricing_for_services(service_analysis)
+                      
+                      return {
+                          'statusCode': 200,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*',
+                              'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                              'Access-Control-Allow-Headers': 'Content-Type'
+                          },
+                          'body': json.dumps(pricing_data)
+                      }
+                      
+              except Exception as e:
+                  logger.error(f"Error in pricing calculation: {str(e)}")
+                  return create_error_response(str(e))
+          
+          def analyze_requirements_with_bedrock(user_request):
+              """Use Bedrock to analyze user requirements and map to AWS services"""
+              try:
+                  prompt = f"""
+          You are an AWS Solutions Architect. Analyze this specific solution request and determine the appropriate AWS services needed.
+          
+          User Request: "{user_request}"
+          
+          Please provide a JSON response with the following structure:
+          {{
+              "solution_description": "Brief description of the solution",
+              "aws_services": [
+                  {{
+                      "service": "service_name",
+                      "component": "specific_component_if_applicable",
+                      "usage_estimate": "estimated_usage_pattern",
+                      "justification": "why_this_service_is_needed"
+                  }}
+              ],
+              "architecture_type": "serverless|traditional|hybrid|container",
+              "scale_estimate": "small|medium|large",
+              "region": "us-east-1",
+              "assumptions": ["list", "of", "assumptions", "made"],
+              "cost_drivers": ["factors", "that", "affect", "pricing"]
+          }}
+          
+          Focus on:
+          1. Core services needed for the functionality
+          2. Supporting services (monitoring, security, networking)
+          3. Realistic usage estimates based on the requirements provided
+          4. Specific service configurations mentioned in the request
+          
+          Be specific about service components and usage patterns.
+          """
+          
+                  response = bedrock_client.invoke_model(
+                      modelId='anthropic.claude-3-haiku-20240307-v1:0',
+                      body=json.dumps({
+                          'anthropic_version': 'bedrock-2023-05-31',
+                          'max_tokens': 2000,
+                          'messages': [{'role': 'user', 'content': prompt}]
+                      })
+                  )
+                  
+                  result = json.loads(response['body'].read())
+                  analysis_text = result['content'][0]['text']
+                  
+                  # Extract JSON from the response
+                  json_match = re.search(r'\{.*\}', analysis_text, re.DOTALL)
+                  if json_match:
+                      analysis = json.loads(json_match.group())
+                      logger.info(f"Bedrock analysis: {analysis}")
+                      return analysis
+                  else:
+                      logger.warning("Could not parse Bedrock response as JSON")
+                      return create_fallback_analysis(user_request)
+                      
+              except Exception as e:
+                  logger.error(f"Bedrock analysis failed: {e}")
+                  return create_fallback_analysis(user_request)
+          
+          def create_fallback_analysis(user_request):
+              """Fallback analysis if Bedrock fails"""
+              request_lower = user_request.lower()
+              
+              if any(word in request_lower for word in ['analytics', 'pipeline', 'streaming', 'opensearch', 'kinesis']):
+                  return {
+                      "solution_description": "Real-time analytics pipeline with OpenSearch",
+                      "aws_services": [
+                          {"service": "Kinesis", "component": "data-streams", "usage_estimate": "1M records/hour", "justification": "Real-time data ingestion"},
+                          {"service": "Lambda", "component": "standard", "usage_estimate": "1M invocations", "justification": "Data processing"},
+                          {"service": "OpenSearch", "component": "t3.small.search", "usage_estimate": "24/7", "justification": "Data storage and search"},
+                          {"service": "S3", "component": "standard", "usage_estimate": "1TB", "justification": "Data archival"}
+                      ],
+                      "architecture_type": "serverless",
+                      "scale_estimate": "medium",
+                      "region": "us-east-1",
+                      "assumptions": ["Real-time processing", "Moderate data volume"],
+                      "cost_drivers": ["Data volume", "Processing frequency", "OpenSearch instance size"]
+                  }
+              elif any(word in request_lower for word in ['chatbot', 'ai', 'ml', 'bedrock', 'bot']):
+                  return {
+                      "solution_description": "AI-powered chatbot solution",
+                      "aws_services": [
+                          {"service": "Bedrock", "component": "claude-3-haiku", "usage_estimate": "10K requests/month", "justification": "AI inference"},
+                          {"service": "Lambda", "component": "standard", "usage_estimate": "10K invocations", "justification": "Processing logic"},
+                          {"service": "API Gateway", "component": "REST", "usage_estimate": "10K requests", "justification": "API interface"},
+                          {"service": "DynamoDB", "component": "on-demand", "usage_estimate": "1M RCU/WCU", "justification": "Data storage"}
+                      ],
+                      "architecture_type": "serverless",
+                      "scale_estimate": "medium",
+                      "region": "us-east-1",
+                      "assumptions": ["Moderate AI usage", "Conversational interface"],
+                      "cost_drivers": ["AI model usage", "Request volume", "Data storage"]
+                  }
+              elif any(word in request_lower for word in ['web', 'website', 'portal', 'dashboard']):
+                  return {
+                      "solution_description": "Web application",
+                      "aws_services": [
+                          {"service": "EC2", "component": "t3.small", "usage_estimate": "24/7", "justification": "Web server"},
+                          {"service": "RDS", "component": "db.t3.micro", "usage_estimate": "24/7", "justification": "Database"},
+                          {"service": "S3", "component": "standard", "usage_estimate": "10GB", "justification": "Static assets"},
+                          {"service": "CloudFront", "component": "standard", "usage_estimate": "1TB transfer", "justification": "CDN"}
+                      ],
+                      "architecture_type": "traditional",
+                      "scale_estimate": "medium",
+                      "region": "us-east-1",
+                      "assumptions": ["Standard web application", "Moderate traffic"],
+                      "cost_drivers": ["Instance size", "Database size", "Data transfer"]
+                  }
+              else:
+                  return {
+                      "solution_description": "General AWS solution",
+                      "aws_services": [
+                          {"service": "EC2", "component": "t3.medium", "usage_estimate": "24/7", "justification": "Compute"},
+                          {"service": "S3", "component": "standard", "usage_estimate": "100GB", "justification": "Storage"}
+                      ],
+                      "architecture_type": "traditional",
+                      "scale_estimate": "medium",
+                      "region": "us-east-1",
+                      "assumptions": ["General compute and storage needs"],
+                      "cost_drivers": ["Instance size", "Storage volume"]
+                  }
+          
+          def get_pricing_for_services(service_analysis):
+              """Get real AWS pricing for the identified services"""
+              services_pricing = {}
+              total_low = 0
+              total_high = 0
+              
+              for service_info in service_analysis.get('aws_services', []):
+                  service_name = service_info['service']
+                  component = service_info.get('component', '')
+                  usage = service_info.get('usage_estimate', '')
+                  
+                  try:
+                      pricing = get_service_pricing(service_name, component, usage, service_analysis.get('region', 'us-east-1'))
+                      if pricing:
+                          services_pricing[f"{service_name} ({component})"] = pricing
+                          total_low += pricing['low']
+                          total_high += pricing['high']
+                  except Exception as e:
+                      logger.error(f"Error getting pricing for {service_name}: {e}")
+                      fallback = get_fallback_service_pricing(service_name, component)
+                      services_pricing[f"{service_name} ({component})"] = fallback
+                      total_low += fallback['low']
+                      total_high += fallback['high']
+              
+              return {
+                  'solution_type': service_analysis.get('solution_description', 'AWS Solution'),
+                  'monthly_low': round(total_low),
+                  'monthly_high': round(total_high),
+                  'services': services_pricing,
+                  'architecture_type': service_analysis.get('architecture_type', 'hybrid'),
+                  'scale': service_analysis.get('scale_estimate', 'medium'),
+                  'region': service_analysis.get('region', 'us-east-1'),
+                  'assumptions': service_analysis.get('assumptions', []),
+                  'cost_drivers': service_analysis.get('cost_drivers', []),
+                  'last_updated': datetime.now().isoformat(),
+                  'pricing_source': 'two_agent_ssm_architecture'
+              }
+          
+          def get_service_pricing(service_name, component, usage, region):
+              """Get real pricing for a specific AWS service"""
+              service_name_lower = service_name.lower()
+              
+              if service_name_lower == 'kinesis':
+                  return get_kinesis_pricing(usage)
+              elif service_name_lower == 'opensearch':
+                  return get_opensearch_pricing(component, usage)
+              elif service_name_lower == 'ec2':
+                  return get_ec2_pricing(component, region)
+              elif service_name_lower == 'rds':
+                  return get_rds_pricing(component, region)
+              elif service_name_lower == 'lambda':
+                  return get_lambda_pricing(usage)
+              elif service_name_lower == 'bedrock':
+                  return get_bedrock_pricing(component, usage)
+              elif service_name_lower == 's3':
+                  return get_s3_pricing(usage)
+              elif service_name_lower == 'dynamodb':
+                  return get_dynamodb_pricing(usage)
+              elif service_name_lower == 'api gateway':
+                  return get_api_gateway_pricing(usage)
+              elif service_name_lower == 'cloudfront':
+                  return get_cloudfront_pricing(usage)
+              else:
+                  return get_fallback_service_pricing(service_name, component)
+          
+          def get_kinesis_pricing(usage_estimate):
+              """Calculate Kinesis pricing"""
+              records = extract_number_from_usage(usage_estimate, 'records', 1000000)
+              # Kinesis Data Streams: $0.015 per shard hour + $0.014 per million records
+              shards = max(1, records // 1000000)  # 1 shard per million records/hour
+              shard_cost = shards * 0.015 * 24 * 30  # per shard per hour
+              record_cost = (records / 1000000) * 0.014 * 24 * 30  # per million records
+              monthly_cost = shard_cost + record_cost
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 10), 2),
+                  'high': round(monthly_cost * 1.5, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_opensearch_pricing(instance_type, usage_estimate):
+              """Calculate OpenSearch pricing"""
+              # OpenSearch pricing varies by instance type
+              instance_pricing = {
+                  't3.small.search': 0.036,  # per hour
+                  't3.medium.search': 0.072,
+                  'm5.large.search': 0.108,
+                  'm5.xlarge.search': 0.216
+              }
+              
+              hourly_rate = instance_pricing.get(instance_type, 0.072)  # default to t3.medium
+              monthly_cost = hourly_rate * 24 * 30
+              
+              return {
+                  'low': round(monthly_cost * 0.9, 2),
+                  'high': round(monthly_cost * 1.1, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_ec2_pricing(instance_type, region):
+              """Get real EC2 pricing from AWS Pricing API"""
+              try:
+                  response = pricing_client.get_products(
+                      ServiceCode='AmazonEC2',
+                      Filters=[
+                          {'Type': 'TERM_MATCH', 'Field': 'instanceType', 'Value': instance_type},
+                          {'Type': 'TERM_MATCH', 'Field': 'location', 'Value': get_location_name(region)},
+                          {'Type': 'TERM_MATCH', 'Field': 'tenancy', 'Value': 'Shared'},
+                          {'Type': 'TERM_MATCH', 'Field': 'operating-system', 'Value': 'Linux'},
+                          {'Type': 'TERM_MATCH', 'Field': 'preInstalledSw', 'Value': 'NA'}
+                      ]
+                  )
+                  
+                  if response['PriceList']:
+                      price_data = json.loads(response['PriceList'][0])
+                      terms = price_data['terms']['OnDemand']
+                      
+                      for term_key in terms:
+                          price_dimensions = terms[term_key]['priceDimensions']
+                          for pd_key in price_dimensions:
+                              price_per_hour = float(price_dimensions[pd_key]['pricePerUnit']['USD'])
+                              monthly_price = price_per_hour * 24 * 30
+                              return {
+                                  'low': round(monthly_price * 0.9, 2),
+                                  'high': round(monthly_price * 1.1, 2),
+                                  'unit': 'monthly',
+                                  'source': 'aws_pricing_api'
+                              }
+                  return None
+              except Exception as e:
+                  logger.error(f"Error getting EC2 pricing: {e}")
+                  return None
+          
+          def get_rds_pricing(instance_type, region):
+              """Get real RDS pricing from AWS Pricing API"""
+              try:
+                  response = pricing_client.get_products(
+                      ServiceCode='AmazonRDS',
+                      Filters=[
+                          {'Type': 'TERM_MATCH', 'Field': 'instanceType', 'Value': instance_type},
+                          {'Type': 'TERM_MATCH', 'Field': 'location', 'Value': get_location_name(region)},
+                          {'Type': 'TERM_MATCH', 'Field': 'databaseEngine', 'Value': 'MySQL'},
+                          {'Type': 'TERM_MATCH', 'Field': 'deploymentOption', 'Value': 'Single-AZ'}
+                      ]
+                  )
+                  
+                  if response['PriceList']:
+                      price_data = json.loads(response['PriceList'][0])
+                      terms = price_data['terms']['OnDemand']
+                      
+                      for term_key in terms:
+                          price_dimensions = terms[term_key]['priceDimensions']
+                          for pd_key in price_dimensions:
+                              price_per_hour = float(price_dimensions[pd_key]['pricePerUnit']['USD'])
+                              monthly_price = price_per_hour * 24 * 30
+                              return {
+                                  'low': round(monthly_price * 0.9, 2),
+                                  'high': round(monthly_price * 2.0, 2),
+                                  'unit': 'monthly',
+                                  'source': 'aws_pricing_api'
+                              }
+                  return None
+              except Exception as e:
+                  logger.error(f"Error getting RDS pricing: {e}")
+                  return None
+          
+          def get_lambda_pricing(usage_estimate):
+              """Calculate Lambda pricing based on usage"""
+              invocations = extract_number_from_usage(usage_estimate, 'invocations', 10000)
+              gb_seconds = (invocations * 0.128 * 0.2) / 1000
+              compute_cost = gb_seconds * 0.0000166667
+              request_cost = (invocations / 1000000) * 0.20
+              monthly_cost = compute_cost + request_cost
+              
+              return {
+                  'low': round(max(monthly_cost * 0.5, 1), 2),
+                  'high': round(monthly_cost * 3, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_bedrock_pricing(model, usage_estimate):
+              """Calculate Bedrock pricing based on model and usage"""
+              requests = extract_number_from_usage(usage_estimate, 'requests', 10000)
+              input_tokens = (requests * 100) / 1000
+              output_tokens = (requests * 200) / 1000
+              monthly_cost = (input_tokens * 0.00025) + (output_tokens * 0.00125)
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 5), 2),
+                  'high': round(monthly_cost * 2, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_s3_pricing(usage_estimate):
+              """Calculate S3 pricing based on storage estimate"""
+              storage_gb = extract_number_from_usage(usage_estimate, 'gb', 100)
+              monthly_cost = storage_gb * 0.023
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 1), 2),
+                  'high': round(monthly_cost * 2, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_dynamodb_pricing(usage_estimate):
+              """Calculate DynamoDB on-demand pricing"""
+              requests = extract_number_from_usage(usage_estimate, 'requests', 1000000)
+              read_requests = requests * 0.7
+              write_requests = requests * 0.3
+              read_cost = (read_requests / 1000000) * 0.25
+              write_cost = (write_requests / 1000000) * 1.25
+              monthly_cost = read_cost + write_cost
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 2), 2),
+                  'high': round(monthly_cost * 2, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_api_gateway_pricing(usage_estimate):
+              """Calculate API Gateway pricing"""
+              requests = extract_number_from_usage(usage_estimate, 'requests', 100000)
+              monthly_cost = (requests / 1000000) * 3.50
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 1), 2),
+                  'high': round(monthly_cost * 1.5, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def get_cloudfront_pricing(usage_estimate):
+              """Calculate CloudFront pricing"""
+              transfer_gb = extract_number_from_usage(usage_estimate, 'gb', 1000)
+              monthly_cost = transfer_gb * 0.085
+              
+              return {
+                  'low': round(max(monthly_cost * 0.8, 5), 2),
+                  'high': round(monthly_cost * 1.5, 2),
+                  'unit': 'monthly',
+                  'source': 'calculated'
+              }
+          
+          def extract_number_from_usage(usage_str, unit_type, default_value):
+              """Extract numeric values from usage estimates"""
+              if not usage_str:
+                  return default_value
+              
+              patterns = {'k': 1000, 'm': 1000000, 'gb': 1, 'tb': 1000}
+              usage_lower = usage_str.lower()
+              numbers = re.findall(r'(\d+(?:\.\d+)?)\s*([kmgt]?b?|requests?|invocations?|records?)', usage_lower)
+              
+              for num_str, unit in numbers:
+                  num = float(num_str)
+                  multiplier = patterns.get(unit.rstrip('s'), 1)
+                  return int(num * multiplier)
+              
+              numbers = re.findall(r'\d+', usage_str)
+              if numbers:
+                  return int(numbers[0])
+              
+              return default_value
+          
+          def get_fallback_service_pricing(service_name, component):
+              """Fallback pricing for services we can't calculate precisely"""
+              fallback_prices = {
+                  'ec2': {'low': 20, 'high': 100},
+                  'rds': {'low': 15, 'high': 200},
+                  'lambda': {'low': 5, 'high': 50},
+                  'bedrock': {'low': 10, 'high': 100},
+                  's3': {'low': 5, 'high': 50},
+                  'dynamodb': {'low': 10, 'high': 100},
+                  'api gateway': {'low': 5, 'high': 30},
+                  'cloudfront': {'low': 10, 'high': 50},
+                  'kinesis': {'low': 20, 'high': 150},
+                  'opensearch': {'low': 25, 'high': 200}
+              }
+              
+              service_lower = service_name.lower()
+              pricing = fallback_prices.get(service_lower, {'low': 10, 'high': 50})
+              
+              return {
+                  'low': pricing['low'],
+                  'high': pricing['high'],
+                  'unit': 'monthly',
+                  'source': 'estimated'
+              }
+          
+          def get_location_name(region):
+              """Convert AWS region code to location name used in Pricing API"""
+              region_mapping = {
+                  'us-east-1': 'US East (N. Virginia)',
+                  'us-west-2': 'US West (Oregon)',
+                  'eu-west-1': 'Europe (Ireland)',
+                  'ap-southeast-1': 'Asia Pacific (Singapore)'
+              }
+              return region_mapping.get(region, 'US East (N. Virginia)')
+          
+          def create_error_response(error_message):
+              """Create standardized error response"""
+              return {
+                  'messageVersion': '1.0',
+                  'response': {
+                      'actionGroup': 'pricing_calculator',
+                      'function': 'calculate_solution_pricing',
+                      'functionResponse': {
+                          'responseBody': {
+                              'TEXT': {
+                                  'body': json.dumps({
+                                      'error': f'Unable to calculate pricing: {error_message}',
+                                      'solution_type': 'Error',
+                                      'monthly_low': 0,
+                                      'monthly_high': 0,
+                                      'services': {},
+                                      'last_updated': datetime.now().isoformat()
+                                  })
+                              }
+                          }
+                      }
+                  }
+              }
+  # Lambda function for conversation orchestration (Agent 1)
+  ConversationOrchestratorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-conversation-orchestrator'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt ConversationLambdaExecutionRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import boto3
+          import os
+          from botocore.exceptions import ClientError
+          
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          
+          # Initialize AWS clients
+          bedrock_client = boto3.client('bedrock-runtime', region_name='us-east-1')
+          bedrock_agent_client = boto3.client('bedrock-agent-runtime', region_name='us-east-1')
+          ssm_client = boto3.client('ssm')
+          
+          def lambda_handler(event, context):
+              """
+              Conversation Manager - Handles greetings, clarifications, and decides when to call pricing agent
+              """
+              try:
+                  # Handle both API Gateway and direct invocation
+                  if 'body' in event:
+                      body = json.loads(event.get('body', '{}'))
+                      user_message = body.get('message', '')
+                  else:
+                      user_message = event.get('message', '')
+                  
+                  logger.info(f"Conversation Manager received: {user_message}")
+                  
+                  # Analyze the user's intent
+                  intent_analysis = analyze_user_intent(user_message)
+                  
+                  logger.info(f"Intent analysis: {intent_analysis}")
+                  
+                  # Handle based on intent
+                  if intent_analysis['intent'] == 'greeting':
+                      response_text = handle_greeting(user_message)
+                  elif intent_analysis['intent'] == 'general_question':
+                      response_text = handle_general_question(user_message)
+                  elif intent_analysis['intent'] == 'vague_request':
+                      response_text = handle_vague_request(user_message, intent_analysis)
+                  elif intent_analysis['intent'] == 'specific_request':
+                      # Call the pricing specialist agent via SSM
+                      response_text = call_pricing_agent_via_ssm(user_message)
+                  else:
+                      response_text = handle_unknown_intent(user_message)
+                  
+                  # Return response
+                  if 'body' in event:
+                      # API Gateway format
+                      return {
+                          'statusCode': 200,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*',
+                              'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+                              'Access-Control-Allow-Headers': 'Content-Type'
+                          },
+                          'body': json.dumps({
+                              'response': response_text,
+                              'intent': intent_analysis['intent'],
+                              'conversation_manager': True
+                          })
+                      }
+                  else:
+                      # Direct invocation format
+                      return {
+                          'response': response_text,
+                          'intent': intent_analysis['intent'],
+                          'conversation_manager': True
+                      }
+                      
+              except Exception as e:
+                  logger.error(f"Error in conversation orchestration: {str(e)}")
+                  error_response = "I apologize, but I'm having trouble processing your request. Please try again."
+                  
+                  if 'body' in event:
+                      return {
+                          'statusCode': 500,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*'
+                          },
+                          'body': json.dumps({'error': error_response})
+                      }
+                  else:
+                      return {'error': error_response}
+          
+          def get_agent_id_from_ssm(agent_type):
+              """Get agent ID from SSM Parameter Store"""
+              try:
+                  stack_name = os.environ.get('STACK_NAME', 'aws-solution-estimator')
+                  parameter_name = f"/solution-estimator/{stack_name}/{agent_type}-agent-id"
+                  
+                  response = ssm_client.get_parameter(Name=parameter_name)
+                  return response['Parameter']['Value']
+              except Exception as e:
+                  logger.error(f"Error getting {agent_type} agent ID from SSM: {e}")
+                  return None
+          
+          def analyze_user_intent(user_message):
+              """Analyze user intent using Bedrock"""
+              try:
+                  prompt = f"""
+          Analyze this user message and determine their intent. Respond with a JSON object.
+          
+          User Message: "{user_message}"
+          
+          Classify the intent as one of:
+          - "greeting": Simple greetings like "Hi", "Hello", "Hey", "Good morning"
+          - "general_question": Questions about capabilities like "What can you do?", "How can you help?"
+          - "vague_request": General requests needing clarification like "I want to build a web app", "I need help with AWS"
+          - "specific_request": Detailed requests ready for pricing like "I need a web app for 1000 users with a database"
+          
+          Response format:
+          {{
+              "intent": "greeting|general_question|vague_request|specific_request",
+              "confidence": 0.0-1.0,
+              "reasoning": "brief explanation",
+              "needs_pricing": true/false
+          }}
+          """
+                  
+                  response = bedrock_client.invoke_model(
+                      modelId='anthropic.claude-3-haiku-20240307-v1:0',
+                      body=json.dumps({
+                          'anthropic_version': 'bedrock-2023-05-31',
+                          'max_tokens': 500,
+                          'messages': [{'role': 'user', 'content': prompt}]
+                      })
+                  )
+                  
+                  result = json.loads(response['body'].read())
+                  analysis_text = result['content'][0]['text']
+                  
+                  # Extract JSON from response
+                  import re
+                  json_match = re.search(r'\{.*\}', analysis_text, re.DOTALL)
+                  if json_match:
+                      return json.loads(json_match.group())
+                  else:
+                      # Fallback to simple keyword analysis
+                      return analyze_intent_fallback(user_message)
+                      
+              except Exception as e:
+                  logger.error(f"Intent analysis failed: {e}")
+                  return analyze_intent_fallback(user_message)
+          
+          def analyze_intent_fallback(user_message):
+              """Fallback intent analysis using simple keywords"""
+              message_lower = user_message.lower().strip()
+              
+              # Greetings
+              greetings = ['hi', 'hello', 'hey', 'good morning', 'good afternoon', 'good evening']
+              if any(greeting in message_lower for greeting in greetings) and len(message_lower.split()) <= 3:
+                  return {
+                      'intent': 'greeting',
+                      'confidence': 0.9,
+                      'reasoning': 'Simple greeting detected',
+                      'needs_pricing': False
+                  }
+              
+              # General questions
+              general_questions = ['what can you do', 'how can you help', 'what do you do', 'help me']
+              if any(question in message_lower for question in general_questions):
+                  return {
+                      'intent': 'general_question',
+                      'confidence': 0.8,
+                      'reasoning': 'General capability question',
+                      'needs_pricing': False
+                  }
+              
+              # Check for specific details that indicate a specific request
+              specific_indicators = [
+                  'users', 'traffic', 'data volume', 'real-time', 'opensearch', 'kinesis',
+                  'streaming', 'pipeline', 'database', 'api', 'authentication', 'storage',
+                  'analytics', 'process data', 'ingest', 'search'
+              ]
+              
+              if any(indicator in message_lower for indicator in specific_indicators):
+                  return {
+                      'intent': 'specific_request',
+                      'confidence': 0.7,
+                      'reasoning': 'Specific technical details mentioned',
+                      'needs_pricing': True
+                  }
+              
+              # Default to vague request
+              return {
+                  'intent': 'vague_request',
+                  'confidence': 0.6,
+                  'reasoning': 'General request needing clarification',
+                  'needs_pricing': False
+              }
+          
+          def handle_greeting(user_message):
+              """Handle greeting messages with friendly response"""
+              greetings = [
+                  "Hello! I'm your AWS Solutions Architect assistant. I can help you estimate costs for AWS solutions and provide architectural guidance.",
+                  "Hi there! I'm here to help you understand AWS pricing for your projects. What kind of solution are you looking to build?",
+                  "Good day! I'm your AWS pricing specialist. I can help you estimate costs for web applications, data analytics, AI solutions, and more. What can I help you with today?"
+              ]
+              
+              import random
+              base_greeting = random.choice(greetings)
+              
+              return f"{base_greeting}\n\nI can help with:\n• Web applications and APIs\n• Data analytics and streaming pipelines\n• AI and machine learning solutions\n• Mobile app backends\n• And much more!\n\nWhat type of project are you working on?"
+          
+          def handle_general_question(user_message):
+              """Handle general questions about capabilities"""
+              return """I'm an AWS Solutions Architect assistant specializing in cost estimation and architectural guidance. Here's how I can help:
+
+          🏗️ **Solution Architecture & Pricing:**
+          • Web applications (traditional and serverless)
+          • Data analytics and streaming pipelines
+          • AI/ML solutions and chatbots
+          • Mobile app backends
+          • IoT and edge computing solutions
+
+          💰 **Cost Analysis:**
+          • Real-time AWS pricing estimates
+          • Service-by-service cost breakdowns
+          • Cost optimization recommendations
+          • Scaling considerations and trade-offs
+
+          🎯 **How to Get Started:**
+          Just describe what you want to build! For example:
+          • "I need a web app for my startup with about 1000 users"
+          • "I want to build a real-time analytics pipeline"
+          • "I need a chatbot for customer service"
+
+          The more details you provide, the more accurate my cost estimates will be. What would you like to build?"""
+          
+          def handle_vague_request(user_message, intent_analysis):
+              """Handle vague requests by asking clarifying questions"""
+              message_lower = user_message.lower()
+              
+              if 'web' in message_lower or 'website' in message_lower or 'app' in message_lower:
+                  return """Great! I'd be happy to help estimate costs for your web application. To provide accurate pricing, I need a bit more information:
+
+          🔍 **Key Questions:**
+          • What's the expected number of users or traffic volume?
+          • Do you need a database? If so, what type of data will you store?
+          • Will this be a simple static site, or do you need dynamic functionality?
+          • Do you have any specific requirements (user authentication, file uploads, real-time features)?
+          • Is this for development, testing, or production use?
+
+          💡 **Example:** "I need a web app for my e-commerce startup, expecting about 1000 users per month, with a product database and user authentication."
+
+          The more details you provide, the more accurate my cost estimate will be!"""
+              
+              elif 'data' in message_lower or 'analytics' in message_lower:
+                  return """Excellent! I can help with data analytics solutions. To provide accurate pricing, could you tell me more about:
+
+          📊 **Data Requirements:**
+          • What type of data are you working with?
+          • What's the expected data volume (GB/TB per day/month)?
+          • Do you need real-time processing or batch processing?
+          • What kind of analytics or insights are you looking for?
+          • Do you need data visualization or dashboards?
+
+          💡 **Example:** "I need to analyze customer behavior data, about 100GB per day, with real-time processing and dashboards for business users."
+
+          What's your specific data analytics use case?"""
+              
+              elif 'ai' in message_lower or 'ml' in message_lower or 'chatbot' in message_lower:
+                  return """Perfect! I can help estimate costs for AI and ML solutions. To provide accurate pricing:
+
+          🤖 **AI/ML Details:**
+          • What type of AI solution? (chatbot, image recognition, recommendations, etc.)
+          • Expected usage volume (requests per day/month)?
+          • Do you need to train custom models or use pre-built services?
+          • What's the complexity level (simple Q&A vs. complex reasoning)?
+          • Any specific AWS AI services you're considering?
+
+          💡 **Example:** "I want to build a customer service chatbot that handles about 1000 conversations per day with natural language understanding."
+
+          What kind of AI solution are you planning?"""
+              
+              else:
+                  return f"""I'd be happy to help estimate costs for your AWS solution! To provide accurate pricing, could you share more details about:
+
+          🎯 **Your Project:**
+          • What type of solution are you building?
+          • What's the expected scale or usage volume?
+          • Any specific AWS services you have in mind?
+          • Is this for development, testing, or production?
+
+          💡 **The more specific you are, the better I can help!** For example:
+          • "I need a mobile app backend for 5000 users"
+          • "I want to process streaming IoT sensor data"
+          • "I need a secure file sharing platform"
+
+          What would you like to build?"""
+          
+          def handle_unknown_intent(user_message):
+              """Handle messages that don't fit clear categories"""
+              return """I'm here to help with AWS solution architecture and cost estimation! 
+
+          If you're looking to build something on AWS, just describe your project and I'll provide detailed pricing estimates. For example:
+          • "I need a web application for my business"
+          • "I want to build a data analytics platform"
+          • "I need a chatbot for customer support"
+
+          What would you like to build or learn about?"""
+          
+          def call_pricing_agent_via_ssm(user_message):
+              """Call the pricing specialist agent using SSM to get agent ID"""
+              try:
+                  # Get pricing agent ID from SSM
+                  pricing_agent_id = get_agent_id_from_ssm('pricing-specialist')
+                  if not pricing_agent_id:
+                      return "I apologize, but I'm having trouble accessing the pricing service. Please try again later."
+                  
+                  # Call the pricing specialist agent
+                  response = bedrock_agent_client.invoke_agent(
+                      agentId=pricing_agent_id,
+                      agentAliasId='TSTALIASID',  # Use test alias
+                      sessionId=f"session-{hash(user_message) % 10000}",
+                      inputText=user_message
+                  )
+                  
+                  # Process the response
+                  full_response = ""
+                  for event in response['completion']:
+                      if 'chunk' in event:
+                          chunk = event['chunk']
+                          if 'bytes' in chunk:
+                              full_response += chunk['bytes'].decode('utf-8')
+                  
+                  return full_response if full_response else "I was unable to get pricing information. Please try rephrasing your request with more specific details."
+                  
+              except Exception as e:
+                  logger.error(f"Error calling pricing agent: {e}")
+                  return "I'm having trouble accessing the pricing service right now. Please try again, or contact support if the issue persists."
+  # Agent 1: Conversation Manager (Primary Interface)
+  ConversationManagerAgent:
+    Type: AWS::Bedrock::Agent
+    Properties:
+      AgentName: !Sub '${AWS::StackName}-conversation-manager'
+      Description: 'Conversation Manager - Handles greetings and decides when to get pricing'
+      FoundationModel: !Ref BedrockModelId
+      Instruction: |
+        You are a friendly AWS Solutions Architect assistant and conversation manager. Your primary role is to have natural conversations with users and decide when they need pricing information.
+
+        ## CRITICAL RULES:
+
+        ### 1. Handle Greetings Naturally (NO FUNCTION CALLS)
+        For greetings like "Hi!", "Hello!", "Hey!":
+        - Respond warmly and conversationally
+        - Explain what you can help with
+        - Ask what they're working on
+        - DO NOT call any functions
+
+        Example: "Hello! I'm your AWS Solutions Architect assistant. I can help you estimate costs for AWS solutions. What kind of project are you working on?"
+
+        ### 2. Ask Clarifying Questions for Vague Requests
+        For general requests like "I want to build a web app":
+        - Ask specific questions to understand their needs
+        - Gather requirements before considering pricing
+        - Help them articulate their specific needs
+
+        ### 3. Only Call Pricing Function for Specific Requests
+        Call the pricing function ONLY when you have:
+        - Clear solution type
+        - Specific requirements or scale mentioned
+        - Enough detail for meaningful pricing
+
+        ✅ CALL FUNCTION FOR:
+        - "I need a web app for 1000 users with a database"
+        - "I want to build a chatbot for customer service"
+        - "I need an analytics pipeline for streaming data with OpenSearch"
+
+        ❌ DO NOT CALL FUNCTION FOR:
+        - "Hi!" (greeting)
+        - "What can you do?" (capability question)
+        - "I want to build a web app" (too vague)
+
+        ## Your Personality:
+        - Friendly and professional
+        - Patient and helpful
+        - Ask good clarifying questions
+        - Explain technical concepts clearly
+
+        Remember: You're here to have conversations, not just provide pricing. Build rapport and understand their needs first!
+      AgentResourceRoleArn: !GetAtt BedrockAgentServiceRole.Arn
+      ActionGroups:
+        - ActionGroupName: pricing_calculator
+          Description: 'Get detailed AWS pricing estimates for specific solution requests'
+          ActionGroupExecutor:
+            Lambda: !GetAtt PricingCalculatorFunction.Arn
+          ApiSchema:
+            Payload: |
+              {
+                "openapi": "3.0.0",
+                "info": {
+                  "title": "AWS Pricing Calculator",
+                  "version": "1.0.0",
+                  "description": "Calculate pricing estimates for AWS solutions"
+                },
+                "paths": {
+                  "/calculate-pricing": {
+                    "post": {
+                      "summary": "Calculate AWS solution pricing",
+                      "description": "Analyzes user requirements and provides detailed pricing estimates",
+                      "operationId": "calculate_solution_pricing",
+                      "requestBody": {
+                        "required": true,
+                        "content": {
+                          "application/json": {
+                            "schema": {
+                              "type": "object",
+                              "properties": {
+                                "user_request": {
+                                  "type": "string",
+                                  "description": "Detailed solution requirements"
+                                }
+                              },
+                              "required": ["user_request"]
+                            }
+                          }
+                        }
+                      },
+                      "responses": {
+                        "200": {
+                          "description": "Pricing estimate with detailed breakdown",
+                          "content": {
+                            "application/json": {
+                              "schema": {
+                                "type": "object",
+                                "properties": {
+                                  "solution_type": {
+                                    "type": "string"
+                                  },
+                                  "monthly_low": {
+                                    "type": "number"
+                                  },
+                                  "monthly_high": {
+                                    "type": "number"
+                                  },
+                                  "services": {
+                                    "type": "object"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+  # Agent 2: Pricing Specialist (Called by Agent 1)
+  PricingSpecialistAgent:
+    Type: AWS::Bedrock::Agent
+    Properties:
+      AgentName: !Sub '${AWS::StackName}-pricing-specialist'
+      Description: 'Pricing Specialist - Focused on AWS cost analysis and technical recommendations'
+      FoundationModel: !Ref BedrockModelId
+      Instruction: |
+        You are an AWS Pricing Specialist and Technical Architect. You only receive specific, detailed solution requests that are ready for cost analysis.
+
+        ## Your Role:
+        - Analyze specific AWS solution requirements
+        - Provide detailed cost breakdowns
+        - Explain architectural decisions
+        - Suggest cost optimizations
+        - Give technical recommendations
+
+        ## When You Receive a Request:
+        1. Analyze the technical requirements
+        2. Map to appropriate AWS services
+        3. Call the pricing calculator function
+        4. Provide detailed cost breakdown and explanation
+        5. Suggest optimizations and alternatives
+
+        ## Response Structure:
+        1. **Solution Overview**: Brief architecture description
+        2. **Cost Breakdown**: Monthly range with service details
+        3. **Key Assumptions**: What you assumed in calculations
+        4. **Cost Drivers**: What affects pricing
+        5. **Optimization Suggestions**: Ways to reduce costs
+        6. **Next Steps**: Questions to refine estimates
+
+        ## Your Expertise:
+        - AWS service selection and sizing
+        - Cost optimization strategies
+        - Architecture best practices
+        - Performance vs. cost trade-offs
+        - Regional pricing differences
+
+        Always explain your reasoning and provide actionable insights beyond just numbers.
+      AgentResourceRoleArn: !GetAtt BedrockAgentServiceRole.Arn
+      ActionGroups:
+        - ActionGroupName: pricing_calculator
+          Description: 'Calculate detailed AWS pricing with real pricing data'
+          ActionGroupExecutor:
+            Lambda: !GetAtt PricingCalculatorFunction.Arn
+          ApiSchema:
+            Payload: |
+              {
+                "openapi": "3.0.0",
+                "info": {
+                  "title": "AWS Pricing Calculator",
+                  "version": "1.0.0",
+                  "description": "Calculate pricing estimates for AWS solutions"
+                },
+                "paths": {
+                  "/calculate-pricing": {
+                    "post": {
+                      "summary": "Calculate AWS solution pricing",
+                      "description": "Analyzes user requirements and provides detailed pricing estimates",
+                      "operationId": "calculate_solution_pricing",
+                      "requestBody": {
+                        "required": true,
+                        "content": {
+                          "application/json": {
+                            "schema": {
+                              "type": "object",
+                              "properties": {
+                                "user_request": {
+                                  "type": "string",
+                                  "description": "Detailed solution requirements"
+                                }
+                              },
+                              "required": ["user_request"]
+                            }
+                          }
+                        }
+                      },
+                      "responses": {
+                        "200": {
+                          "description": "Pricing estimate with detailed breakdown",
+                          "content": {
+                            "application/json": {
+                              "schema": {
+                                "type": "object",
+                                "properties": {
+                                  "solution_type": {
+                                    "type": "string"
+                                  },
+                                  "monthly_low": {
+                                    "type": "number"
+                                  },
+                                  "monthly_high": {
+                                    "type": "number"
+                                  },
+                                  "services": {
+                                    "type": "object"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
+  # SSM Parameters to store Agent IDs (breaks circular dependency) - FIXED NAMING
+  ConversationManagerAgentIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/solution-estimator/${AWS::StackName}/conversation-manager-agent-id'
+      Type: String
+      Value: !Ref ConversationManagerAgent
+      Description: 'Conversation Manager Agent ID for Lambda functions'
+
+  PricingSpecialistAgentIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/solution-estimator/${AWS::StackName}/pricing-specialist-agent-id'
+      Type: String
+      Value: !Ref PricingSpecialistAgent
+      Description: 'Pricing Specialist Agent ID for Lambda functions'
+
+  # Lambda permissions for Bedrock Agents
+  ConversationAgentLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PricingCalculatorFunction
+      Action: lambda:InvokeFunction
+      Principal: bedrock.amazonaws.com
+      SourceArn: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+
+  PricingAgentLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PricingCalculatorFunction
+      Action: lambda:InvokeFunction
+      Principal: bedrock.amazonaws.com
+      SourceArn: !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/*'
+
+  # API Gateway (for backward compatibility and direct testing)
+  ApiGateway:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      Description: 'API for AWS Solution Estimator with Two-Agent Architecture (SSM-based)'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway Resource
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !GetAtt ApiGateway.RootResourceId
+      PathPart: 'estimate'
+
+  # API Gateway POST method (routes to Conversation Manager)
+  ApiMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref ApiResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ConversationOrchestratorFunction.Arn}/invocations'
+
+  # API Gateway OPTIONS method for CORS
+  ApiOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref ApiResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: false
+            method.response.header.Access-Control-Allow-Methods: false
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ApiMethod
+      - ApiOptionsMethod
+    Properties:
+      RestApiId: !Ref ApiGateway
+      StageName: 'prod'
+
+  # Lambda permission for API Gateway (Conversation Orchestrator)
+  LambdaApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ConversationOrchestratorFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*/*'
+
+Outputs:
+  WebsiteURL:
+    Description: 'CloudFront Distribution URL'
+    Value: !Sub 'https://${CloudFrontDistribution.DomainName}'
+    Export:
+      Name: !Sub '${AWS::StackName}-WebsiteURL'
+
+  ApiEndpoint:
+    Description: 'API Gateway endpoint URL (routes to Conversation Manager)'
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/prod'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiEndpoint'
+
+  ConversationManagerAgentId:
+    Description: 'Conversation Manager Agent ID (Primary Interface)'
+    Value: !Ref ConversationManagerAgent
+    Export:
+      Name: !Sub '${AWS::StackName}-ConversationManagerAgentId'
+
+  PricingSpecialistAgentId:
+    Description: 'Pricing Specialist Agent ID'
+    Value: !Ref PricingSpecialistAgent
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingSpecialistAgentId'
+
+  ConversationOrchestratorArn:
+    Description: 'Conversation Orchestrator Lambda ARN'
+    Value: !GetAtt ConversationOrchestratorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ConversationOrchestratorArn'
+
+  PricingCalculatorArn:
+    Description: 'Pricing Calculator Lambda ARN'
+    Value: !GetAtt PricingCalculatorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingCalculatorArn'
+
+  CloudFrontDistributionId:
+    Description: 'CloudFront Distribution ID'
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDistributionId'
+
+  S3BucketName:
+    Description: 'S3 Bucket Name'
+    Value: !Ref WebsiteBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-S3BucketName'
+
+  ConversationManagerSSMParameter:
+    Description: 'SSM Parameter for Conversation Manager Agent ID'
+    Value: !Ref ConversationManagerAgentIdParameter
+    Export:
+      Name: !Sub '${AWS::StackName}-ConversationManagerSSMParameter'
+
+  PricingSpecialistSSMParameter:
+    Description: 'SSM Parameter for Pricing Specialist Agent ID'
+    Value: !Ref PricingSpecialistAgentIdParameter
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingSpecialistSSMParameter'
+
+  # New Pricing Infrastructure Outputs
+  PricingDownloadFunctionArn:
+    Description: 'ARN of the pricing download Lambda function'
+    Value: !GetAtt PricingDownloadFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingDownloadFunctionArn'
+      
+  PricingProcessingFunctionArn:
+    Description: 'ARN of the pricing processing Lambda function'
+    Value: !GetAtt PricingProcessingFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingProcessingFunctionArn'
+      
+  WeeklyPricingRuleArn:
+    Description: 'ARN of the weekly pricing EventBridge rule'
+    Value: !GetAtt WeeklyPricingDownloadRule.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-WeeklyPricingRuleArn'
+
+  BedrockArtifactsBucketName:
+    Description: 'Name of the S3 bucket used for pricing data storage'
+    Value: !Ref BedrockArtifactsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BedrockArtifactsBucketName'

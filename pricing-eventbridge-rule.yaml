@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'EventBridge rule to trigger weekly AWS pricing data downloads'
+
+Resources:
+  # EventBridge rule to trigger weekly on Sundays at 2 AM UTC
+  WeeklyPricingDownloadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-weekly-pricing-download'
+      Description: 'Triggers weekly AWS pricing data download and processing'
+      ScheduleExpression: 'cron(0 2 ? * SUN *)'  # Every Sunday at 2 AM UTC
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt PricingDownloadFunction.Arn
+          Id: 'PricingDownloadTarget'
+
+  # Permission for EventBridge to invoke the Lambda function
+  PricingDownloadLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PricingDownloadFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt WeeklyPricingDownloadRule.Arn
+
+  # IAM role for the pricing download Lambda
+  PricingDownloadExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: S3PricingBucketAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - 'arn:aws:s3:::bedrock-artifacts-926942775727'
+                  - 'arn:aws:s3:::bedrock-artifacts-926942775727/*'
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt PricingProcessingFunction.Arn
+
+  # Lambda function for downloading raw pricing data
+  PricingDownloadFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-pricing-download'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt PricingDownloadExecutionRole.Arn
+      Timeout: 900  # 15 minutes
+      MemorySize: 1024
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import requests
+          from datetime import datetime
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          s3_client = boto3.client('s3')
+          lambda_client = boto3.client('lambda')
+
+          BUCKET_NAME = 'bedrock-artifacts-926942775727'
+          RAW_PREFIX = 'raw-pricing'
+
+          # Services to download pricing for
+          SERVICES_TO_DOWNLOAD = [
+              'AmazonEC2',
+              'AmazonRDS', 
+              'AmazonES',      # OpenSearch
+              'AmazonSageMaker',
+              'AWSLambda',
+              'AmazonDynamoDB',
+              'AmazonS3'
+          ]
+
+          def lambda_handler(event, context):
+              """Download raw AWS pricing data and trigger processing"""
+              
+              try:
+                  logger.info("Starting weekly pricing data download")
+                  
+                  # Get the pricing index
+                  index_url = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/index.json"
+                  logger.info(f"Fetching pricing index from: {index_url}")
+                  
+                  index_response = requests.get(index_url, timeout=30)
+                  index_response.raise_for_status()
+                  index_data = index_response.json()
+                  
+                  downloaded_services = []
+                  
+                  for service_code in SERVICES_TO_DOWNLOAD:
+                      try:
+                          logger.info(f"Processing {service_code}...")
+                          
+                          if service_code not in index_data.get('offers', {}):
+                              logger.warning(f"Service {service_code} not found in pricing index")
+                              continue
+                          
+                          # Get service pricing URL
+                          service_info = index_data['offers'][service_code]
+                          service_url = service_info.get('currentVersionUrl')
+                          
+                          if not service_url:
+                              logger.warning(f"No pricing URL found for {service_code}")
+                              continue
+                          
+                          full_url = f"https://pricing.us-east-1.amazonaws.com{service_url}"
+                          logger.info(f"Downloading {service_code} from: {full_url}")
+                          
+                          # Download service pricing data
+                          service_response = requests.get(full_url, timeout=300)  # 5 minute timeout
+                          service_response.raise_for_status()
+                          
+                          # Save raw data to S3
+                          s3_key = f"{RAW_PREFIX}/{service_code.lower()}-{datetime.now().strftime('%Y-%m-%d')}.json"
+                          
+                          s3_client.put_object(
+                              Bucket=BUCKET_NAME,
+                              Key=s3_key,
+                              Body=service_response.content,
+                              ContentType='application/json',
+                              Metadata={
+                                  'service': service_code,
+                                  'download_date': datetime.now().isoformat(),
+                                  'source_url': full_url
+                              }
+                          )
+                          
+                          downloaded_services.append({
+                              'service': service_code,
+                              's3_key': s3_key,
+                              'size_mb': round(len(service_response.content) / 1024 / 1024, 2)
+                          })
+                          
+                          logger.info(f"Successfully downloaded {service_code} ({downloaded_services[-1]['size_mb']} MB)")
+                          
+                      except Exception as e:
+                          logger.error(f"Error downloading {service_code}: {str(e)}")
+                          continue
+                  
+                  # Trigger processing Lambda
+                  if downloaded_services:
+                      logger.info("Triggering pricing processing function")
+                      
+                      processing_payload = {
+                          'downloaded_services': downloaded_services,
+                          'download_date': datetime.now().isoformat()
+                      }
+                      
+                      lambda_client.invoke(
+                          FunctionName=context.function_name.replace('-download', '-processing'),
+                          InvocationType='Event',  # Async invocation
+                          Payload=json.dumps(processing_payload)
+                      )
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': 'Pricing download completed successfully',
+                          'downloaded_services': len(downloaded_services),
+                          'services': [s['service'] for s in downloaded_services]
+                      })
+                  }
+                  
+              except Exception as e:
+                  logger.error(f"Error in pricing download: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({
+                          'error': str(e)
+                      })
+                  }
+
+Outputs:
+  PricingDownloadFunctionArn:
+    Description: 'ARN of the pricing download Lambda function'
+    Value: !GetAtt PricingDownloadFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-PricingDownloadFunctionArn'
+      
+  WeeklyPricingRuleArn:
+    Description: 'ARN of the weekly pricing EventBridge rule'
+    Value: !GetAtt WeeklyPricingDownloadRule.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-WeeklyPricingRuleArn'
